@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+.idea/
+.vscode/
+
+# 前端
+frontend/node_modules/
+frontend/dist/
