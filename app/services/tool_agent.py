@@ -1,55 +1,30 @@
-"""大模型工具调用编排：模型决定调用 MCP，宿主执行并把结果交回模型。"""
+"""LangChain 工具调用编排：ChatOpenAI.astream + LangChain MCP 工具。"""
 import json
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_mcp_adapters.client import MultiServerMCPClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.llm.client import llm_chat_stream
+from app.llm.client import create_chat_model
 from app.models import Message, RelaySession, User
 from app.services import rag
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL_NAMES = {"get_user_account", "get_token_usage"}
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_user_account",
-            "description": "通过 MCP 查询当前用户的实时 Token 余额和累计充值。涉及余额、充值金额时必须调用。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "user_id": {"type": "string", "description": "系统提供的当前用户 UUID"}
-                },
-                "required": ["user_id"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_token_usage",
-            "description": "通过 MCP 查询当前用户的累计 Token 消耗、用量记录次数和最近明细。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "user_id": {"type": "string", "description": "系统提供的当前用户 UUID"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
-                },
-                "required": ["user_id"],
-                "additionalProperties": False,
-            },
-        },
-    },
-]
+PROMPT = ChatPromptTemplate.from_messages(
+    [
+        ("system", "{system}"),
+        MessagesPlaceholder("history"),
+        ("human", "{query}"),
+    ]
+)
 
 
 @dataclass
@@ -62,69 +37,73 @@ class AgentResult:
     completion_tokens: int = 0
 
 
-def _tool_data(result) -> dict:
-    if getattr(result, "isError", False):
-        texts = [getattr(item, "text", "") for item in result.content]
-        raise RuntimeError("；".join(texts) or "MCP 工具执行失败")
-    structured = getattr(result, "structuredContent", None)
-    if structured is not None:
-        return structured
-    texts = [getattr(item, "text", "") for item in result.content if getattr(item, "text", "")]
-    if len(texts) == 1:
-        try:
-            return json.loads(texts[0])
-        except json.JSONDecodeError:
-            return {"content": texts[0]}
-    return {"content": texts}
-
-
-async def _call_mcp(tool_calls: list[dict], user_id: str) -> list[dict]:
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "app.mcp_server"],
-        cwd=str(ROOT),
-    )
-    results: list[dict] = []
-    async with stdio_client(params) as (read_stream, write_stream):
-        async with ClientSession(
-            read_stream, write_stream, read_timeout_seconds=timedelta(seconds=30)
-        ) as session:
-            await session.initialize()
-            for call in tool_calls:
-                function = call.get("function") or {}
-                name = function.get("name", "")
-                try:
-                    arguments = function.get("arguments") or "{}"
-                    if isinstance(arguments, str):
-                        arguments = json.loads(arguments)
-                    if name not in TOOL_NAMES:
-                        raise ValueError(f"未知工具：{name}")
-                    arguments["user_id"] = user_id
-                    result = await session.call_tool(name, arguments)
-                    results.append({"call_id": call.get("id"), "data": _tool_data(result)})
-                except Exception as exc:
-                    results.append({"call_id": call.get("id"), "data": {"error": str(exc)}})
-    return results
-
-
-def _history_messages(history: list[Message]) -> list[dict]:
-    return [
-        {"role": "user" if item.role == "user" else "assistant", "content": item.content}
-        for item in history[-get_settings().history_window :]
-    ]
-
-
 @dataclass
 class AgentEvent:
     delta: str = ""
     result: AgentResult | None = None
 
 
+def _content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("text"):
+                parts.append(str(block["text"]))
+        return "".join(parts)
+    return str(content or "")
+
+
+def _tool_output(result: Any) -> str:
+    if isinstance(result, str):
+        return result
+    if isinstance(result, list):
+        texts = [
+            str(item["text"])
+            for item in result
+            if isinstance(item, dict) and item.get("text")
+        ]
+        if texts:
+            return "\n".join(texts)
+    return json.dumps(result, ensure_ascii=False, default=str)
+
+
+def _usage(metadata: dict | None) -> tuple[int, int, int]:
+    if not metadata:
+        return 0, 0, 0
+    prompt_tokens = int(metadata.get("input_tokens") or 0)
+    completion_tokens = int(metadata.get("output_tokens") or 0)
+    total_tokens = int(metadata.get("total_tokens") or (prompt_tokens + completion_tokens))
+    return prompt_tokens, completion_tokens, total_tokens
+
+
+def _history_messages(history: list[Message]) -> list:
+    return [
+        HumanMessage(content=item.content)
+        if item.role == "user"
+        else AIMessage(content=item.content)
+        for item in history[-get_settings().history_window :]
+    ]
+
+
+def _sources(hits: list[tuple]) -> list[dict]:
+    return [
+        {"title": doc.metadata.get("title", ""), "score": round(score, 4)}
+        for doc, score in hits
+    ]
+
+
 async def answer_with_tools_stream(
     db: AsyncSession, session: RelaySession, user: User, query: str, history: list[Message]
 ) -> AsyncIterator[AgentEvent]:
     hits = await rag.retrieve(db, query)
-    blocks = "\n\n".join(f"[{i + 1}] 《{hit.doc_title}》\n{hit.content}" for i, hit in enumerate(hits))
+    blocks = "\n\n".join(
+        f"[{i + 1}] 《{doc.metadata.get('title', '')}》\n{doc.page_content}"
+        for i, (doc, _) in enumerate(hits)
+    )
     system = f"""你是「hana AI 智能客服中转站」的客服助手，礼貌、简洁、专业。
 当前用户：{user.name}
 当前用户 UUID：{user.id}
@@ -140,76 +119,94 @@ async def answer_with_tools_stream(
 
 【检索资料】：
 {blocks or "（无相关知识库资料）"}"""
-    messages = [
-        {"role": "system", "content": system},
-        *_history_messages(history),
-        {"role": "user", "content": query},
-    ]
-    prompt_tokens = completion_tokens = 0
+    messages = PROMPT.format_messages(
+        system=system, history=_history_messages(history), query=query
+    )
+
+    mcp = MultiServerMCPClient(
+        {
+            "hana": {
+                "command": sys.executable,
+                "args": ["-m", "app.mcp_server"],
+                "cwd": str(ROOT),
+                "transport": "stdio",
+            }
+        }
+    )
+    tools = await mcp.get_tools()
+    tool_map = {tool.name: tool for tool in tools}
+    model = create_chat_model(max_tokens=600)
+    bound = model.bind_tools(tools)
+
+    prompt_tokens = completion_tokens = total_tokens = 0
     tools_used: list[str] = []
+    answer = ""
 
     for _ in range(get_settings().max_tool_rounds):
-        result = None
-        async for event in llm_chat_stream(messages, tools=TOOLS, temperature=0.2, max_tokens=600):
-            if event.delta:
-                yield AgentEvent(delta=event.delta)
-            if event.result:
-                result = event.result
-        if result is None:
-            raise RuntimeError("对话模型未返回结果")
-        prompt_tokens += result.prompt_tokens
-        completion_tokens += result.completion_tokens
+        full = None
+        async for chunk in bound.astream(messages):
+            full = chunk if full is None else full + chunk
+            p, c, t = _usage(chunk.usage_metadata)
+            prompt_tokens += p
+            completion_tokens += c
+            total_tokens += t
+            text = _content_text(chunk.content)
+            if text:
+                yield AgentEvent(delta=text)
 
-        if not result.tool_calls:
+        if full is None:
+            raise RuntimeError("对话模型未返回结果")
+        answer = _content_text(full.content).strip()
+        tool_calls = full.tool_calls or []
+        if not tool_calls:
             yield AgentEvent(
                 result=AgentResult(
-                    answer=result.content.strip() or "抱歉，暂时没有生成回答。",
-                    sources=[] if tools_used else [
-                        {"title": hit.doc_title, "score": round(hit.score, 4)} for hit in hits
-                    ],
+                    answer=answer or "抱歉，暂时没有生成回答。",
+                    sources=[] if tools_used else _sources(hits),
                     tools_used=tools_used,
-                    tokens_used=prompt_tokens + completion_tokens,
+                    tokens_used=total_tokens,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                 )
             )
             return
 
-        messages.append(
-            {
-                "role": "assistant",
-                "content": result.content or "",
-                "tool_calls": result.tool_calls,
-            }
-        )
-        mcp_results = await _call_mcp(result.tool_calls, user.id)
-        for call, tool_result in zip(result.tool_calls, mcp_results):
-            name = (call.get("function") or {}).get("name", "")
-            if name in TOOL_NAMES and "error" not in tool_result["data"] and name not in tools_used:
-                tools_used.append(name)
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_result["call_id"],
-                    "content": json.dumps(tool_result["data"], ensure_ascii=False),
-                }
-            )
+        messages.append(AIMessage(content=full.content, tool_calls=tool_calls))
+        for call in tool_calls:
+            name = call.get("name", "")
+            arguments = dict(call.get("args") or {})
+            arguments["user_id"] = user.id
+            tool = tool_map.get(name)
+            if tool is None:
+                output = json.dumps({"error": f"未知工具：{name}"}, ensure_ascii=False)
+            else:
+                try:
+                    output = _tool_output(await tool.ainvoke(arguments))
+                    if name in TOOL_NAMES and name not in tools_used:
+                        tools_used.append(name)
+                except Exception as exc:
+                    output = json.dumps({"error": str(exc)}, ensure_ascii=False)
+            messages.append(ToolMessage(content=output, tool_call_id=call.get("id") or name))
 
     final = None
-    async for event in llm_chat_stream(messages, temperature=0.2, max_tokens=700):
-        if event.delta:
-            yield AgentEvent(delta=event.delta)
-        if event.result:
-            final = event.result
-    if final is None:
-        raise RuntimeError("对话模型未返回结果")
+    async for chunk in model.astream(messages):
+        final = chunk if final is None else final + chunk
+        p, c, t = _usage(chunk.usage_metadata)
+        prompt_tokens += p
+        completion_tokens += c
+        total_tokens += t
+        text = _content_text(chunk.content)
+        if text:
+            yield AgentEvent(delta=text)
+    answer = _content_text(final.content).strip() if final else ""
+
     yield AgentEvent(
         result=AgentResult(
-            answer=final.content.strip() or "抱歉，暂时没有生成回答。",
+            answer=answer or "抱歉，暂时没有生成回答。",
             sources=[],
             tools_used=tools_used,
-            tokens_used=prompt_tokens + completion_tokens + final.total_tokens,
-            prompt_tokens=prompt_tokens + final.prompt_tokens,
-            completion_tokens=completion_tokens + final.completion_tokens,
+            tokens_used=total_tokens,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
         )
     )

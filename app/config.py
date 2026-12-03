@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     dashscope_api_key: str = ""
     dashscope_base_url: str = "https://api-inference.modelscope.cn/v1/"
     llm_model: str = "Qwen/Qwen3.5-27B"
+    llm_enable_thinking: bool = False
 
     # RAG 向量化
     embedding_api_key: str = ""

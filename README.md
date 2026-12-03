@@ -4,7 +4,7 @@
 
 - 内置知识库 + RAG，按模型真实 Token 用量扣费。
 - 直接在对话中查询用户 Token 余额、累计充值和 Token 用量。
-- 大模型通过 OpenAI 兼容工具调用发起请求，后端经 MCP 查询 MySQL，再把结果交回模型回答。
+- 全链路基于 LangChain：`ChatOpenAI.astream` 流式生成、LangChain MCP Adapter 调用工具、`OpenAIEmbeddings` + `RecursiveCharacterTextSplitter` 构建 RAG。
 - 数据实时读取 MySQL，不依赖单独的用户账务页面。
 
 ## 启动
@@ -20,13 +20,13 @@ python run.py               # 启动后打开 http://localhost:8000
 
 ```text
 app/
-  api/routes_chat.py     对话、MCP 工具编排与 Token 扣费
+  api/routes_chat.py     对话、SSE 流式输出与 Token 扣费
   mcp_server.py          账务 MCP 服务
-  services/tool_agent.py 模型工具调用循环
+  services/tool_agent.py LangChain 工具调用循环（astream + MCP）
   api/routes_users.py     用户、充值与用量接口
-  llm/client.py           模型调用与 Token 用量
-  services/rag.py         知识库检索与回答
-  services/embeddings.py  向量化
+  llm/client.py           ChatOpenAI 模型工厂
+  services/rag.py         文本切分、索引与检索
+  services/embeddings.py  LangChain OpenAIEmbeddings 封装
   services/vector_store.py 向量检索
   models.py               MySQL 数据表
 frontend/
