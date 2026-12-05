@@ -1,22 +1,22 @@
 """LangChain 工具调用编排：ChatOpenAI.astream + LangChain MCP 工具。"""
 import json
-import sys
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.tools import load_mcp_tools
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.llm.client import create_chat_model
 from app.models import Message, RelaySession, User
 from app.services import rag
+from app.services.mcp_client import MCP_SERVER_NAME, get_mcp_client
 
-ROOT = Path(__file__).resolve().parents[2]
+logger = logging.getLogger("hana.mcp")
 TOOL_NAMES = {"get_user_account", "get_token_usage"}
 PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -123,20 +123,23 @@ async def answer_with_tools_stream(
         system=system, history=_history_messages(history), query=query
     )
 
-    mcp = MultiServerMCPClient(
-        {
-            "hana": {
-                "command": sys.executable,
-                "args": ["-m", "app.mcp_server"],
-                "cwd": str(ROOT),
-                "transport": "stdio",
-            }
-        }
-    )
-    tools = await mcp.get_tools()
-    tool_map = {tool.name: tool for tool in tools}
+    client = get_mcp_client()
+    async with client.session(MCP_SERVER_NAME) as mcp_session:
+        tools = await load_mcp_tools(mcp_session)
+        tool_map = {tool.name: tool for tool in tools}
+        logger.info("MCP 账务工具已就绪：%s", ", ".join(tool_map))
+        async for event in _answer_with_mcp(messages, tool_map, user, hits):
+            yield event
+
+
+async def _answer_with_mcp(
+    messages: list,
+    tool_map: dict[str, Any],
+    user: User,
+    hits: list[tuple],
+) -> AsyncIterator[AgentEvent]:
     model = create_chat_model(max_tokens=600)
-    bound = model.bind_tools(tools)
+    bound = model.bind_tools(list(tool_map.values())) if tool_map else model
 
     prompt_tokens = completion_tokens = total_tokens = 0
     tools_used: list[str] = []
