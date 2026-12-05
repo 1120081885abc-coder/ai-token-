@@ -89,8 +89,9 @@ async function reloadMessages() {
 function pushLocalMessage(text) {
   const stamp = Date.now()
   messages.value.push({ id: `local-u-${stamp}`, role: 'user', content: text })
-  const bot = { id: `local-b-${stamp}`, role: 'bot', content: '', sources: [], streaming: true }
-  messages.value.push(bot)
+  messages.value.push({ id: `local-b-${stamp}`, role: 'bot', content: '', sources: [], streaming: true })
+  // 取回数组中的响应式代理，直接改原始对象不会触发 Vue 重新渲染
+  const bot = messages.value[messages.value.length - 1]
   scrollBottom()
   return bot
 }
